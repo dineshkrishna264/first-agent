@@ -66,6 +66,72 @@ def call_gemini(input_data, previous_id):
     raise last_error
 
 
+def run_turn(user_input: str, last_id: str | None = None, verbose: bool = True) -> dict:
+    start = time.perf_counter()
+
+    try:
+        interaction, used_model = call_gemini(user_input, last_id)
+
+        steps = 0
+        tool_calls_made = []
+
+        while any(s.type == "function_call" for s in interaction.steps):
+            if steps >= MAX_STEPS:
+                if verbose:
+                    print(f"  [Stopped] Reached max tool steps ({MAX_STEPS}).", flush=True)
+                log_event("max_steps_reached", max_steps=MAX_STEPS)
+                break
+            steps += 1
+
+            function_results = []
+
+            for step in interaction.steps:
+                if step.type == "function_call":
+                    tool_name = step.name
+                    tool_args = step.arguments or {}
+                    tool_calls_made.append({"tool": tool_name, "args": tool_args})
+
+                    if verbose:
+                        print(f"  [Tool Call {steps}/{MAX_STEPS}] {tool_name}({tool_args})", flush=True)
+
+                    fn = TOOLS_MAP.get(tool_name)
+                    if fn is None:
+                        result = f"Error: unknown tool '{tool_name}'"
+                    else:
+                        result = fn(**tool_args)
+
+                    if verbose:
+                        print(f"  [Tool Result] {result[:120]}{'...' if len(result) > 120 else ''}", flush=True)
+                    log_event("tool_call", step=steps, tool=tool_name, args=tool_args)
+
+                    function_results.append({
+                        "type": "function_result",
+                        "name": tool_name,
+                        "call_id": step.id,
+                        "result": [{"type": "text", "text": json.dumps(result)}],
+                    })
+
+            interaction, used_model = call_gemini(function_results, interaction.id)
+
+        elapsed = round(time.perf_counter() - start, 2)
+        new_last_id = interaction.id
+        save_last_id(new_last_id)
+        log_event("turn_complete", model=used_model, elapsed_s=elapsed, tool_steps=steps)
+
+        return {
+            "reply": interaction.output_text,
+            "model": used_model,
+            "elapsed_s": elapsed,
+            "tool_calls": tool_calls_made,
+            "last_id": new_last_id,
+        }
+
+    except Exception as e:
+        elapsed = round(time.perf_counter() - start, 2)
+        log_event("error", elapsed_s=elapsed, error=str(e))
+        raise
+
+
 def main():
     last_id = load_last_id()
     print(f"Agent ready | Active model: {MODELS[0]}")
@@ -88,55 +154,13 @@ def main():
             continue
 
         print("Agent is thinking...", flush=True)
-        start = time.perf_counter()
 
         try:
-            interaction, used_model = call_gemini(user_input, last_id)
-
-            steps = 0
-            while any(s.type == "function_call" for s in interaction.steps):
-                if steps >= MAX_STEPS:
-                    print(f"  [Stopped] Reached max tool steps ({MAX_STEPS}).", flush=True)
-                    log_event("max_steps_reached", max_steps=MAX_STEPS)
-                    break
-                steps += 1
-
-                function_results = []
-
-                for step in interaction.steps:
-                    if step.type == "function_call":
-                        tool_name = step.name
-                        tool_args = step.arguments or {}
-                        print(f"  [Tool Call {steps}/{MAX_STEPS}] {tool_name}({tool_args})", flush=True)
-
-                        fn = TOOLS_MAP.get(tool_name)
-                        if fn is None:
-                            result = f"Error: unknown tool '{tool_name}'"
-                        else:
-                            result = fn(**tool_args)
-
-                        print(f"  [Tool Result] {result[:120]}{'...' if len(result) > 120 else ''}", flush=True)
-                        log_event("tool_call", step=steps, tool=tool_name, args=tool_args)
-
-                        function_results.append({
-                            "type": "function_result",
-                            "name": tool_name,
-                            "call_id": step.id,
-                            "result": [{"type": "text", "text": json.dumps(result)}],
-                        })
-
-                interaction, used_model = call_gemini(function_results, interaction.id)
-
-            elapsed = time.perf_counter() - start
-            last_id = interaction.id
-            save_last_id(last_id)
-            log_event("turn_complete", model=used_model, elapsed_s=round(elapsed, 2), tool_steps=steps)
-            print(f"\nAgent [{used_model}] ({elapsed:.2f}s): {interaction.output_text}\n")
-
+            result = run_turn(user_input, last_id=last_id, verbose=True)
+            last_id = result["last_id"]
+            print(f"\nAgent [{result['model']}] ({result['elapsed_s']:.2f}s): {result['reply']}\n")
         except Exception as e:
-            elapsed = time.perf_counter() - start
-            log_event("error", elapsed_s=round(elapsed, 2), error=str(e))
-            print(f"\nError after {elapsed:.2f}s: {e}\n")
+            print(f"\nError: {e}\n")
 
 
 if __name__ == "__main__":
