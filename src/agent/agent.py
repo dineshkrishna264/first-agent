@@ -7,6 +7,7 @@ from google.genai import types
 from src.agent.logger import log_event
 from src.agent.memory import clear_memory, load_last_id, save_last_id
 from src.agent.tools import TOOL_DECLARATIONS, TOOLS_MAP
+
 load_dotenv()
 
 client = genai.Client(
@@ -40,7 +41,18 @@ def is_retryable_error(err_text: str) -> bool:
     )
 
 
+def execute_tool(tool_name: str, tool_args: dict):
+    fn = TOOLS_MAP.get(tool_name)
+    if fn is None:
+        return f"Error: unknown tool '{tool_name}'"
+    try:
+        return fn(**tool_args)
+    except Exception as e:
+        return f"Error executing '{tool_name}': {type(e).__name__}: {e}"
+
+
 def call_gemini(input_data, previous_id):
+    """Non-streaming helper kept for tests/evals.py."""
     last_error = None
 
     for i, model_name in enumerate(MODELS):
@@ -60,78 +72,11 @@ def call_gemini(input_data, previous_id):
                 last_error = e
                 if i + 1 < len(MODELS):
                     next_model = MODELS[i + 1]
-                    print(f"  [Fallback] {model_name} unavailable — switching to {next_model}", flush=True)
                     log_event("fallback", failed_model=model_name, next_model=next_model, error=err_text)
                 continue
             raise
 
     raise last_error
-
-
-def run_turn(user_input: str, last_id: str | None = None, verbose: bool = True) -> dict:
-    start = time.perf_counter()
-
-    try:
-        interaction, used_model = call_gemini(user_input, last_id)
-
-        steps = 0
-        tool_calls_made = []
-
-        while any(s.type == "function_call" for s in interaction.steps):
-            if steps >= MAX_STEPS:
-                if verbose:
-                    print(f"  [Stopped] Reached max tool steps ({MAX_STEPS}).", flush=True)
-                log_event("max_steps_reached", max_steps=MAX_STEPS)
-                break
-            steps += 1
-
-            function_results = []
-
-            for step in interaction.steps:
-                if step.type == "function_call":
-                    tool_name = step.name
-                    tool_args = step.arguments or {}
-                    tool_calls_made.append({"tool": tool_name, "args": tool_args})
-
-                    if verbose:
-                        print(f"  [Tool Call {steps}/{MAX_STEPS}] {tool_name}({tool_args})", flush=True)
-
-                    fn = TOOLS_MAP.get(tool_name)
-                    if fn is None:
-                        result = f"Error: unknown tool '{tool_name}'"
-                    else:
-                        result = fn(**tool_args)
-
-                    if verbose:
-                        print(f"  [Tool Result] {result[:120]}{'...' if len(result) > 120 else ''}", flush=True)
-                    log_event("tool_call", step=steps, tool=tool_name, args=tool_args)
-
-                    function_results.append({
-                        "type": "function_result",
-                        "name": tool_name,
-                        "call_id": step.id,
-                        "result": [{"type": "text", "text": json.dumps(result)}],
-                    })
-
-            interaction, used_model = call_gemini(function_results, interaction.id)
-
-        elapsed = round(time.perf_counter() - start, 2)
-        new_last_id = interaction.id
-        save_last_id(new_last_id)
-        log_event("turn_complete", model=used_model, elapsed_s=elapsed, tool_steps=steps)
-
-        return {
-            "reply": interaction.output_text,
-            "model": used_model,
-            "elapsed_s": elapsed,
-            "tool_calls": tool_calls_made,
-            "last_id": new_last_id,
-        }
-
-    except Exception as e:
-        elapsed = round(time.perf_counter() - start, 2)
-        log_event("error", elapsed_s=elapsed, error=str(e))
-        raise
 
 
 def run_turn_stream(user_input: str, last_id: str | None = None):
@@ -165,11 +110,9 @@ def run_turn_stream(user_input: str, last_id: str | None = None):
                     for event in stream:
                         event_type = getattr(event, "event_type", None)
 
-                        # Capture the interaction ID for memory / next tool step
                         if hasattr(event, "interaction") and event.interaction:
                             current_interaction_id = event.interaction.id
 
-                        # Track when a function_call step starts
                         if event_type == "step.start":
                             step = getattr(event, "step", None)
                             if step and getattr(step, "type", None) == "function_call":
@@ -180,7 +123,6 @@ def run_turn_stream(user_input: str, last_id: str | None = None):
                                     "args_str": "",
                                 }
 
-                        # Handle streamed text tokens AND streamed tool argument JSON
                         elif event_type == "step.delta":
                             delta = getattr(event, "delta", None)
                             if not delta:
@@ -209,7 +151,6 @@ def run_turn_stream(user_input: str, last_id: str | None = None):
             if not stream_succeeded:
                 raise last_error
 
-            # If Gemini didn't call any tools, we're done!
             if not pending_calls:
                 elapsed = round(time.perf_counter() - start, 2)
                 if current_interaction_id:
@@ -223,7 +164,6 @@ def run_turn_stream(user_input: str, last_id: str | None = None):
                 }
                 return
 
-            # Safety stop if the model keeps calling tools
             if steps >= MAX_STEPS:
                 log_event("max_steps_reached", max_steps=MAX_STEPS, stream=True)
                 yield {"type": "error", "message": f"Reached max tool steps ({MAX_STEPS})."}
@@ -237,8 +177,7 @@ def run_turn_stream(user_input: str, last_id: str | None = None):
                 tool_args = json.loads(call["args_str"]) if call["args_str"].strip() else {}
                 yield {"type": "tool_call", "tool": tool_name, "args": tool_args}
 
-                fn = TOOLS_MAP.get(tool_name)
-                result = f"Error: unknown tool '{tool_name}'" if fn is None else fn(**tool_args)
+                result = execute_tool(tool_name, tool_args)
                 log_event("tool_call", step=steps, tool=tool_name, args=tool_args, stream=True)
 
                 function_results.append({
@@ -278,14 +217,17 @@ def main():
             print("Memory cleared! Starting a fresh conversation.\n")
             continue
 
-        print("Agent is thinking...", flush=True)
-
-        try:
-            result = run_turn(user_input, last_id=last_id, verbose=True)
-            last_id = result["last_id"]
-            print(f"\nAgent [{result['model']}] ({result['elapsed_s']:.2f}s): {result['reply']}\n")
-        except Exception as e:
-            print(f"\nError: {e}\n")
+        print("\nAgent: ", end="", flush=True)
+        for event in run_turn_stream(user_input, last_id=last_id):
+            if event["type"] == "token":
+                print(event["text"], end="", flush=True)
+            elif event["type"] == "tool_call":
+                print(f"\n  [Tool] {event['tool']}({event['args']})", flush=True)
+            elif event["type"] == "done":
+                last_id = event["last_id"]
+                print(f"\n  [{event['model']} • {event['elapsed_s']}s]\n")
+            elif event["type"] == "error":
+                print(f"\nError: {event['message']}\n")
 
 
 if __name__ == "__main__":
