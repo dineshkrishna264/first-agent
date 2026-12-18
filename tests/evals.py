@@ -1,7 +1,7 @@
 import time
 
-from agent import MODELS, call_gemini
-from tools import read_file
+from src.agent.agent import MODELS, call_gemini
+from src.agent.tools import read_file
 
 TEST_CASES = [
     {"prompt": "What is the capital of France?", "expected_tool": None},

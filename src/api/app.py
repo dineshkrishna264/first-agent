@@ -1,10 +1,13 @@
+import json
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-from agent import MODELS, run_turn
-from logger import log_event
-from memory import clear_memory, load_last_id
+from src.agent.agent import MODELS, run_turn, run_turn_stream
+from src.agent.logger import log_event
+from src.agent.memory import clear_memory, load_last_id
+
 
 app = FastAPI(title="First Agent API")
 
@@ -55,6 +58,25 @@ def chat(req: ChatRequest):
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+@app.post("/chat/stream")
+def chat_stream(req: ChatRequest):
+    if not req.message.strip():
+        raise HTTPException(status_code=400, detail="Message cannot be empty.")
+
+    last_id = load_last_id()
+
+    def event_generator():
+        for event in run_turn_stream(req.message, last_id=last_id):
+            yield f"data: {json.dumps(event)}\n\n"
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+        },
+    )
 
 @app.post("/reset")
 def reset():
